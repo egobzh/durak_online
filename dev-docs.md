@@ -9,37 +9,45 @@
 Проект организован по принципам чистой слоистой архитектуры (Clean/Hexagonal Architecture):
 
 ```
-code/
+.
 ├── cmd/
 │   └── server/
-│       └── main.go                  # Точка входа в приложение, инициализация зависимостей
-├── docs/                            # Сгенерированные Swagger-спецификации (swagger.json, docs.go)
+│       └── main.go                       # Точка входа в приложение, инициализация зависимостей (wire-style)
+├── docs/                                 # Сгенерированные Swagger-спецификации (docs.go, swagger.json, swagger.yaml)
 ├── internal/
-│   ├── config/                      # Загрузка переменных окружения (порты, БД, JWT, TTL)
+│   ├── config/
+│   │   └── config.go                     # Загрузка переменных окружения (порты, БД, JWT, TTL)
 │   ├── delivery/
 │   │   └── http/
-│   │       ├── handler.go           # Контроллеры / HTTP-хэндлеры для Auth и Profile
-│   │       ├── router.go            # Регистрация маршрутов Gin и Swagger UI
+│   │       ├── handler.go                # HTTP-хэндлеры (AuthHandler): регистрация, логин, сброс пароля, профиль
+│   │       ├── router.go                 # Регистрация маршрутов Gin, /health и Swagger UI
 │   │       └── middleware/
-│   │           └── auth.go          # Проверка Bearer JWT и версий токена (инвалидация сессий)
+│   │           └── auth.go               # Проверка Bearer JWT и сверка token_version (инвалидация сессий)
 │   ├── domain/
-│   │   └── models.go                # Модели сущностей (User, PasswordResetToken), DTO и интерфейсы
+│   │   └── models.go                     # Сущности (User, PasswordResetToken), DTO, ошибки и интерфейсы
+│   │                                     # (UserRepository, PasswordResetRepository, ResetLinkSender, AuthService)
 │   ├── notifier/
-│   │   └── console.go               # Реализация ResetLinkSender для логирования ссылок в консоль
+│   │   └── console.go                    # ConsoleResetLinkSender — печать ссылки сброса пароля в консоль
 │   ├── repository/
 │   │   └── postgres/
-│   │       └── postgres.go          # Подключение к PostgreSQL, автосоздание схемы и репозитории
+│   │       ├── db.go                     # Подключение к PostgreSQL и автосоздание схемы (users, password_reset_tokens)
+│   │       ├── user/
+│   │       │   └── repository.go         # Реализация UserRepository
+│   │       └── resettoken/
+│   │           └── repository.go         # Реализация PasswordResetRepository
 │   └── service/
-│       └── auth.go                  # Бизнес-логика: регистрация, сброс пароля, профиль
+│       └── auth.go                       # Бизнес-логика AuthService: регистрация, логин, сброс пароля, профиль
 ├── pkg/
 │   ├── hasher/
-│   │   └── hasher.go                # Хэширование паролей bcrypt
+│   │   └── hasher.go                     # Хэширование паролей bcrypt
 │   └── token/
-│       └── jwt.go                   # Генерация и валидация JWT
-├── dev-docs.md                      # Настоящее руководство разработчика
-├── docker-compose.yml               # Запуск сервиса и базы данных PostgreSQL
-└── Dockerfile                       # Multi-stage сборка Go-бинарника в минимальном Alpine
+│       └── jwt.go                        # Генерация и валидация JWT
+├── dev-docs.md                           # Настоящее руководство разработчика
+├── docker-compose.yml                    # Запуск сервиса и базы данных PostgreSQL
+└── Dockerfile                            # Multi-stage сборка Go-бинарника в минимальном Alpine
 ```
+
+Поток зависимостей: `main.go` собирает всё вручную — репозитории → сервис → хэндлер → роутер. Сервис и репозитории зависят от интерфейсов из `internal/domain`, а не от конкретных реализаций.
 
 ---
 
@@ -47,23 +55,30 @@ code/
 
 1. **Регистрация (`POST /api/v1/auth/register`)**:
    - Без авторизации;
-   - Проверка уникальности e-mail и логина;
+   - Проверка уникальности e-mail и логина (409 при конфликте);
    - Хэширование пароля (`bcrypt`);
    - Начисление стартового капитала: **5000 кредитов** и **1200 рейтинга** (по SRS / PRD);
-   - Автоматическая генерация JWT-токена на 24 часа.
-2. **Запрос сброса пароля (`POST /api/v1/auth/forgot-password`)**:
+   - Автоматическая генерация JWT-токена (по умолчанию на 24 часа).
+2. **Вход в аккаунт (`POST /api/v1/auth/login`)**:
+   - Без авторизации;
+   - Аутентификация по логину (`username`) и паролю;
+   - Единая ошибка 401 «неверный логин или пароль» в обоих случаях (не раскрывает существование аккаунта);
+   - Возвращает JWT-токен и данные пользователя.
+3. **Запрос сброса пароля (`POST /api/v1/auth/forgot-password`)**:
    - Без авторизации;
    - Защита от перебора аккаунтов (*anti-enumeration*): возвращается одинаковый статус независимо от того, существует e-mail или нет;
-   - Токен сброса с временем жизни (TTL) 30 минут;
+   - Токен сброса (UUID) с временем жизни (TTL) 30 минут;
    - Вывод ссылки и токена через абстракцию `ResetLinkSender` в консоль.
-3. **Подтверждение сброса пароля (`POST /api/v1/auth/reset-password`)**:
+4. **Подтверждение сброса пароля (`POST /api/v1/auth/reset-password`)**:
    - Без авторизации;
    - Проверка срока действия и однократности использования токена;
    - **Инвалидация всех активных сессий**: инкрементируется `token_version` пользователя, после чего старые токены на других девайсах становятся невалидными (401).
-4. **Профиль игрока (`GET /api/v1/profile/me`)**:
+5. **Профиль игрока (`GET /api/v1/profile/me`)**:
    - Доступен строго по Bearer токену (`Authorization: Bearer <token>`);
    - Возвращает: `id`, `email`, `username`, `credits`, `rating`, `total_matches`, `wins`.
-5. **Интерактивная Swagger документация**:
+6. **Проверка здоровья (`GET /health`)**:
+   - Без авторизации; возвращает `{"status": "ok"}` (для docker-compose / мониторинга).
+7. **Интерактивная Swagger документация**:
    - UI доступен по адресу: `http://localhost:8080/swagger/index.html`.
 
 ---
@@ -80,12 +95,7 @@ code/
 
 ### 4.1 Быстрый запуск через Docker Compose (Рекомендуется)
 
-Перейдите в директорию `code`:
-```bash
-cd code
-```
-
-Запустите сборку и контейнеры в фоне:
+Из корня проекта запустите сборку и контейнеры в фоне:
 ```bash
 docker compose up --build -d
 ```
@@ -139,12 +149,12 @@ go install github.com/swaggo/swag/cmd/swag@latest
 *Убедитесь, что путь `$(go env GOPATH)/bin` добавлен в переменную окружения `PATH`.*
 
 ### 5.2 Перегенерация документации
-Выполните команду из корня папки `code`:
+Выполните команду из корня проекта:
 ```bash
 swag init -g ./cmd/server/main.go -o ./docs --parseDependency --parseInternal
 ```
 
-После перегенерации в каталоге `code/docs/` обновятся файлы `docs.go`, `swagger.json`, `swagger.yaml`.
+После перегенерации в каталоге `docs/` обновятся файлы `docs.go`, `swagger.json`, `swagger.yaml`.
 При перезапуске сервера интерактивный Swagger UI будет доступен по адресу:
 👉 **[http://localhost:8080/swagger/index.html](http://localhost:8080/swagger/index.html)**
 
@@ -180,7 +190,18 @@ curl -X POST http://localhost:8080/api/v1/auth/register \
 }
 ```
 
-### 6.2 Получение своего профиля
+### 6.2 Вход в аккаунт
+```bash
+curl -X POST http://localhost:8080/api/v1/auth/login \
+  -H "Content-Type: application/json" \
+  -d '{
+    "username": "CardMaster",
+    "password": "Password123"
+  }'
+```
+**Ответ (200 OK):** тот же формат, что у регистрации (`token` + `user`).
+
+### 6.3 Получение своего профиля
 ```bash
 curl -X GET http://localhost:8080/api/v1/profile/me \
   -H "Authorization: Bearer <ВСТАВЬТЕ_ВАШ_ТОКЕН>"
@@ -198,7 +219,16 @@ curl -X GET http://localhost:8080/api/v1/profile/me \
 }
 ```
 
-### 6.3 Запрос сброса пароля
+### 6.4 Проверка здоровья сервиса
+```bash
+curl -X GET http://localhost:8080/health
+```
+**Ответ (200 OK):**
+```json
+{"status": "ok"}
+```
+
+### 6.5 Запрос сброса пароля
 ```bash
 curl -X POST http://localhost:8080/api/v1/auth/forgot-password \
   -H "Content-Type: application/json" \
@@ -217,7 +247,7 @@ Expires in:  30 minutes
 =======================================================
 ```
 
-### 6.4 Подтверждение смены пароля
+### 6.6 Подтверждение смены пароля
 ```bash
 curl -X POST http://localhost:8080/api/v1/auth/reset-password \
   -H "Content-Type: application/json" \
