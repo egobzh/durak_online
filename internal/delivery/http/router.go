@@ -2,6 +2,7 @@ package http
 
 import (
 	"durak-online/internal/delivery/http/middleware"
+	"durak-online/internal/delivery/ws"
 	"durak-online/internal/domain"
 	"github.com/gin-gonic/gin"
 	swaggerFiles "github.com/swaggo/files"
@@ -12,6 +13,7 @@ func SetupRouter(
 	authHandler *AuthHandler,
 	authService domain.AuthService,
 	userRepo domain.UserRepository,
+	wsHandler *ws.Handler,
 ) *gin.Engine {
 	r := gin.Default()
 
@@ -38,6 +40,8 @@ func SetupRouter(
 		{
 			profile.GET("/me", authHandler.GetProfile)
 		}
+
+		api.GET("/ws", wsHandler.HandleWS)
 	}
 
 	return r

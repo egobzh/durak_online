@@ -63,9 +63,31 @@ func (p *DB) initSchema(ctx context.Context) error {
 		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW()
 	);
 
+	CREATE TABLE IF NOT EXISTS matches (
+		id UUID PRIMARY KEY DEFAULT gen_random_uuid(),
+		status VARCHAR(20) NOT NULL DEFAULT 'waiting_start',
+		max_players INT NOT NULL DEFAULT 4,
+		bank BIGINT NOT NULL DEFAULT 0,
+		created_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		started_at TIMESTAMP WITH TIME ZONE,
+		finished_at TIMESTAMP WITH TIME ZONE
+	);
+
+	CREATE TABLE IF NOT EXISTS match_players (
+		match_id UUID NOT NULL REFERENCES matches(id) ON DELETE CASCADE,
+		user_id UUID NOT NULL REFERENCES users(id),
+		slot INT NOT NULL,
+		place INT,
+		rating_before INT NOT NULL,
+		joined_at TIMESTAMP WITH TIME ZONE NOT NULL DEFAULT NOW(),
+		PRIMARY KEY (match_id, user_id)
+	);
+
 	CREATE INDEX IF NOT EXISTS idx_users_email ON users(email);
 	CREATE INDEX IF NOT EXISTS idx_users_username ON users(username);
 	CREATE INDEX IF NOT EXISTS idx_reset_tokens_token ON password_reset_tokens(token);
+	CREATE INDEX IF NOT EXISTS idx_match_players_user ON match_players(user_id);
+	CREATE INDEX IF NOT EXISTS idx_matches_status ON matches(status);
 	`
 	_, err := p.SQL.ExecContext(ctx, query)
 	return err
