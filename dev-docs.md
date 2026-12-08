@@ -12,31 +12,44 @@
 .
 ├── cmd/
 │   └── server/
-│       └── main.go                       # Точка входа в приложение, инициализация зависимостей (wire-style)
+│       └── main.go                       # Точка входа в приложение, инициализация зависимостей (wire-style),
+│                                         # запуск тикера матчмейкинга, graceful shutdown
 ├── docs/                                 # Сгенерированные Swagger-спецификации (docs.go, swagger.json, swagger.yaml)
 ├── internal/
 │   ├── config/
-│   │   └── config.go                     # Загрузка переменных окружения (порты, БД, JWT, TTL)
+│   │   └── config.go                     # Загрузка переменных окружения (порты, БД, JWT, TTL, матчмейкинг, WebSocket)
 │   ├── delivery/
-│   │   └── http/
-│   │       ├── handler.go                # HTTP-хэндлеры (AuthHandler): регистрация, логин, сброс пароля, профиль
-│   │       ├── router.go                 # Регистрация маршрутов Gin, /health и Swagger UI
-│   │       └── middleware/
-│   │           └── auth.go               # Проверка Bearer JWT и сверка token_version (инвалидация сессий)
+│   │   ├── http/
+│   │   │   ├── handler.go                # HTTP-хэндлеры (AuthHandler): регистрация, логин, сброс пароля, профиль
+│   │   │   ├── router.go                 # Регистрация маршрутов Gin, /health, /api/v1/ws и Swagger UI
+│   │   │   └── middleware/
+│   │   │       └── auth.go               # Проверка Bearer JWT и сверка token_version (инвалидация сессий)
+│   │   └── ws/
+│   │       ├── hub.go                    # ConnectionHub: реестр WebSocket-соединений, heartbeat, рассылка событий
+│   │       └── handler.go                # WS-endpoint: upgrade, JWT-аутентификация, роутинг команд search:start/cancel
 │   ├── domain/
-│   │   └── models.go                     # Сущности (User, PasswordResetToken), DTO, ошибки и интерфейсы
-│   │                                     # (UserRepository, PasswordResetRepository, ResetLinkSender, AuthService)
+│   │   ├── models.go                     # Сущности (User, PasswordResetToken), DTO, ошибки и интерфейсы авторизации
+│   │   └── match.go                      # Сущности Match/MatchPlayer, события, ошибки и интерфейсы
+│   │                                     # (MatchmakingService, MatchRepository, ConnectionHub)
 │   ├── notifier/
 │   │   └── console.go                    # ConsoleResetLinkSender — печать ссылки сброса пароля в консоль
 │   ├── repository/
 │   │   └── postgres/
-│   │       ├── db.go                     # Подключение к PostgreSQL и автосоздание схемы (users, password_reset_tokens)
+│   │       ├── db.go                     # Подключение к PostgreSQL и автосоздание схемы
+│   │       │                             # (users, password_reset_tokens, matches, match_players)
 │   │       ├── user/
 │   │       │   └── repository.go         # Реализация UserRepository
-│   │       └── resettoken/
-│   │           └── repository.go         # Реализация PasswordResetRepository
+│   │       ├── resettoken/
+│   │       │   └── repository.go         # Реализация PasswordResetRepository
+│   │       └── match/
+│   │           ├── repository.go         # Реализация MatchRepository: транзакционное создание матча,
+│   │           │                         # проверка «игрок не в матче», отмена зависших waiting_start
+│   │           └── repository_test.go    # Интеграционный тест (требует TEST_DATABASE_URL)
 │   └── service/
-│       └── auth.go                       # Бизнес-логика AuthService: регистрация, логин, сброс пароля, профиль
+│       ├── auth.go                       # Бизнес-логика AuthService: регистрация, логин, сброс пароля, профиль
+│       ├── matchmaking.go                # Движок матчмейкинга: очередь (бакеты по ставке), тикер,
+│       │                                 # эластичное рейтинговое окно, жадная группировка
+│       └── matchmaking_test.go           # Юнит-тесты TC-3.1–TC-3.3, формулы окна, совместимости, бенчмарк NFR-3
 ├── pkg/
 │   ├── hasher/
 │   │   └── hasher.go                     # Хэширование паролей bcrypt
@@ -51,7 +64,7 @@
 
 ---
 
-## 2. Реализованный функционал (MVP Этап 1)
+## 2. Реализованный функционал (MVP Этап 1 + Матчмейкинг)
 
 1. **Регистрация (`POST /api/v1/auth/register`)**:
    - Без авторизации;
@@ -80,6 +93,23 @@
    - Без авторизации; возвращает `{"status": "ok"}` (для docker-compose / мониторинга).
 7. **Интерактивная Swagger документация**:
    - UI доступен по адресу: `http://localhost:8080/swagger/index.html`.
+8. **Матчмейкинг (поиск матча, FR-3.1–FR-3.3)**:
+   - WebSocket-шлюз `GET /api/v1/ws?token=<JWT>` (валидация токена и `token_version` на upgrade) — единственная точка входа в матчмейкинг;
+   - Команды клиента: `search:start` (`bet`, `players` — точное число игроков в матче: 2–4, по умолчанию 4), `search:cancel`, `ping`;
+   - События сервера: `search_started`, `match_found`, `search_timeout`, `search_cancelled`, `search_rejected` (`already_searching` / `in_match` / `invalid_bet` / `invalid_players`), `pong`;
+   - Эластичное рейтинговое окно: старт `±200`, `+50` каждые 60 сек ожидания, потолок `±700`;
+   - Таймаут поиска 600 сек → `search_timeout`;
+   - Очередь in-memory, разбита на бакеты по ставке (`bet`): подбираются только игроки с одинаковой ставкой, одинаковым запрошенным числом игроков и совместимым рейтингом;
+   - Матч создаётся, как только набралась полная группа запрошенного размера;
+   - При нахождении группы матч атомарно создаётся в PostgreSQL (`matches` + `match_players` со снапшотами рейтинга, статус `waiting_start`, `bank = bet × игроков`), игроки получают `match_found`;
+   - Инварианты: нельзя встать в очередь дважды; нельзя искать, находясь в незавершённом матче; ставка валидируется против кредитов; при дисконнекте WS игрок автоматически выбывает из очереди; переподключение по тому же токену не создаёт дубля в очереди.
+9. **Тесты**:
+   - Юнит-тесты движка (`internal/service/matchmaking_test.go`): формула окна, TC-3.1–TC-3.3, инварианты очереди, состав матча — `go test ./internal/service/`;
+   - Бенчмарк NFR-3: `go test ./internal/service/ -bench=BenchmarkTick1000Seekers -run='^$'`;
+   - Интеграционные тесты (требуют PostgreSQL, см. переменную `TEST_DATABASE_URL`):
+     ```bash
+     TEST_DATABASE_URL='postgres://postgres:postgres@localhost:5432/durak_db?sslmode=disable' go test ./...
+     ```
 
 ---
 
@@ -270,6 +300,16 @@ curl -X POST http://localhost:8080/api/v1/auth/reset-password \
 | `JWT_EXPIRATION_HOURS` | `24` | Срок жизни JWT токена в часах |
 | `RESET_BASE_URL` | `http://localhost:8080/api/v1/auth/reset-password` | Базовый URL для генерации ссылки восстановления |
 | `RESET_TOKEN_TTL_MINUTES` | `30` | Срок действия токена сброса пароля в минутах |
+| `MM_BASE_WINDOW` | `200` | Базовое рейтинговое окно поиска (FR-3.1) |
+| `MM_STEP` | `50` | Шаг расширения окна (FR-3.2) |
+| `MM_STEP_EVERY_SEC` | `60` | Период расширения окна, сек (FR-3.2) |
+| `MM_MAX_WINDOW` | `700` | Потолок рейтингового окна (FR-3.2) |
+| `MM_TIMEOUT_SEC` | `600` | Таймаут поиска до `search_timeout` (FR-3.3) |
+| `MM_TICK_MS` | `500` | Период тикера матчмейкера, мс |
+| `MM_MIN_PLAYERS` | `2` | Минимально допустимое число игроков в матче |
+| `MM_MAX_PLAYERS` | `4` | Максимально допустимое число игроков в матче (дефолт при `players=0`) |
+| `WS_PING_SEC` | `30` | Интервал heartbeat (ping) WebSocket |
+| `WS_WRITE_WAIT_SEC` | `10` | Дедлайн записи в WebSocket-соединение |
 
 ---
 
