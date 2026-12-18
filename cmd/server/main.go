@@ -1,13 +1,21 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"log"
+	"net/http"
+	"os/signal"
+	"syscall"
+	"time"
 
 	_ "durak-online/docs"
 	"durak-online/internal/config"
 	deliveryHttp "durak-online/internal/delivery/http"
+	"durak-online/internal/delivery/ws"
 	"durak-online/internal/notifier"
 	"durak-online/internal/repository/postgres"
+	"durak-online/internal/repository/postgres/match"
 	"durak-online/internal/repository/postgres/resettoken"
 	"durak-online/internal/repository/postgres/user"
 	"durak-online/internal/service"
@@ -37,6 +45,7 @@ func main() {
 
 	userRepo := user.NewRepository(pg.SQL)
 	resetRepo := resettoken.NewRepository(pg.SQL)
+	matchRepo := match.NewRepository(pg.SQL)
 	bcryptHasher := hasher.NewBcryptHasher(10)
 	jwtManager := token.NewJWTManager(cfg.JWTSecret, cfg.JWTExpiration)
 	consoleSender := notifier.NewConsoleResetLinkSender(cfg.ResetBaseURL)
@@ -50,13 +59,38 @@ func main() {
 		cfg.ResetTokenTTLMin,
 	)
 
+	hub := ws.NewHub(cfg.WSPingInterval, cfg.WSWriteWait)
+	matchmakingService := service.NewMatchmakingService(matchRepo, userRepo, hub, cfg.MM)
+	wsHandler := ws.NewHandler(hub, matchmakingService, authService, userRepo, cfg.WSPingInterval)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	go matchmakingService.Run(ctx)
+
 	authHandler := deliveryHttp.NewAuthHandler(authService)
-	router := deliveryHttp.SetupRouter(authHandler, authService, userRepo)
+	router := deliveryHttp.SetupRouter(authHandler, authService, userRepo, wsHandler)
 
-	log.Printf("Starting Durak Online HTTP Server on port :%s", cfg.ServerPort)
-	log.Printf("Swagger documentation available at http://localhost:%s/swagger/index.html", cfg.ServerPort)
-
-	if err := router.Run(":" + cfg.ServerPort); err != nil {
-		log.Fatalf("Server error: %v", err)
+	server := &http.Server{
+		Addr:    ":" + cfg.ServerPort,
+		Handler: router,
 	}
+
+	go func() {
+		log.Printf("Starting Durak Online HTTP Server on port :%s", cfg.ServerPort)
+		log.Printf("Swagger documentation available at http://localhost:%s/swagger/index.html", cfg.ServerPort)
+		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("Server error: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	log.Printf("Shutting down...")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Printf("HTTP server shutdown error: %v", err)
+	}
+	hub.CloseAll()
 }
